@@ -5,3 +5,7 @@ kitty-terminfo
 binutils
 iptables
 ipset
+screen
+tmux
+micro
+rsync

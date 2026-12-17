@@ -1,0 +1,209 @@
+name: Build Custom VyOS ISO & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag / ISO version (empty = auto YYYY.MM.DD-HHMM)"
+        required: false
+        default: ""
+      vyos_1x_ref:
+        description: "Branch, tag, or commit of m41denx/vyos-1x to build"
+        required: false
+        default: "rolling"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CONTAINER_IMAGE: vyos/vyos-build:rolling
+
+jobs:
+  build-kernel-eoip:
+    name: Build Linux Kernel & vyos-eoip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout vyos-build
+        uses: actions/checkout@v4
+
+      - name: Build linux-kernel and vyos-eoip packages
+        run: |
+          docker run --rm --privileged \
+            -v "${{ github.workspace }}:/vyos" \
+            -w /vyos/scripts/package-build/linux-kernel \
+            "${{ env.CONTAINER_IMAGE }}" \
+            ./build.py --packages linux-kernel eoip
+
+      - name: Collect and verify kernel + eoip .deb packages
+        run: |
+          mkdir -p out-debs
+          cd scripts/package-build/linux-kernel
+          ls -lh *.deb
+          for f in linux-image-*.deb; do
+            case "$f" in
+              *-dbg_*.deb) continue ;;
+              *) cp "$f" "${{ github.workspace }}/out-debs/" ;;
+            esac
+          done
+          cp vyos-eoip_*.deb "${{ github.workspace }}/out-debs/"
+          ls -lh "${{ github.workspace }}/out-debs/"
+          test "$(ls -1 "${{ github.workspace }}/out-debs"/linux-image-*.deb | wc -l)" -ge 1
+          test "$(ls -1 "${{ github.workspace }}/out-debs"/vyos-eoip_*.deb | wc -l)" -ge 1
+
+      - name: Upload kernel & eoip .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-eoip-debs
+          path: out-debs/*.deb
+          retention-days: 3
+
+  build-vyos-1x:
+    name: Build m41denx/vyos-1x (with EoIP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout vyos-build
+        uses: actions/checkout@v4
+
+      - name: Override vyos-1x ref if requested
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.vyos_1x_ref != '' }}
+        run: |
+          sed -i 's|^commit_id = .*|commit_id = "${{ inputs.vyos_1x_ref }}"|' scripts/package-build/vyos-1x/package.toml
+          cat scripts/package-build/vyos-1x/package.toml
+
+      - name: Build vyos-1x package
+        run: |
+          docker run --rm --privileged \
+            -v "${{ github.workspace }}:/vyos" \
+            -w /vyos/scripts/package-build/vyos-1x \
+            "${{ env.CONTAINER_IMAGE }}" \
+            ./build.py
+
+      - name: Collect and verify vyos-1x .deb packages
+        run: |
+          mkdir -p out-debs
+          cd scripts/package-build/vyos-1x
+          ls -lh *.deb
+          cp vyos-1x_*.deb libvyosconfig0_*.deb vyos-user-utils_*.deb "${{ github.workspace }}/out-debs/"
+          rm -f "${{ github.workspace }}/out-debs"/*-dbgsym_*.deb
+          ls -lh "${{ github.workspace }}/out-debs/"
+          test "$(ls -1 "${{ github.workspace }}/out-debs"/vyos-1x_*.deb | wc -l)" -ge 1
+
+      - name: Upload vyos-1x .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyos-1x-debs
+          path: out-debs/*.deb
+          retention-days: 3
+
+  build-iso-release:
+    name: Build VyOS ISO & Publish Release
+    needs: [build-kernel-eoip, build-vyos-1x]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout vyos-build
+        uses: actions/checkout@v4
+
+      - name: Download kernel & eoip .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-eoip-debs
+          path: packages
+
+      - name: Download vyos-1x .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          name: vyos-1x-debs
+          path: packages
+
+      - name: Verify local packages directory
+        run: ls -lh packages/
+
+      - name: Determine release tag and version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#v}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+            VER="${TAG#v}"
+          else
+            VER="$(date -u +'%Y.%m.%d-%H%M')"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Release tag=${TAG}, ISO version=${VER}"
+
+      - name: Build VyOS generic ISO image
+        run: |
+          docker run --rm --privileged \
+            --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
+            -v "${{ github.workspace }}:/vyos" \
+            -w /vyos \
+            "${{ env.CONTAINER_IMAGE }}" \
+            sudo ./build-vyos-image \
+              --architecture amd64 \
+              --build-by "${{ github.repository_owner }}" \
+              --build-type release \
+              --version "${{ steps.meta.outputs.version }}" \
+              generic
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets
+          ISO_NAME="vyos-${{ steps.meta.outputs.version }}-amd64.iso"
+          cp build/live-image-amd64.hybrid.iso "release-assets/${ISO_NAME}"
+          if [ -f build/manifest.json ]; then
+            cp build/manifest.json "release-assets/manifest.json"
+          fi
+          (cd release-assets && sha256sum "${ISO_NAME}" > "${ISO_NAME}.sha256")
+          ls -lh release-assets/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          NOTES=$(cat <<'EOF'
+          Custom VyOS 1.5 (rolling) amd64 ISO built from `${{ github.repository }}@${{ github.sha }}`.
+
+          Includes:
+          - Linux 6.18 kernel with `CONFIG_DEBUG_INFO_BTF=y` + `CONFIG_DEBUG_INFO_BTF_MODULES=y`, `ip_set*`, `ipt_SYNPROXY`, `xt_bpf`, and in-tree `igb` (native XDP)
+          - `vyos-eoip` (bbonev/eoip v2.4 kernel modules + CLI) and native `interfaces eoip` + bonding/bridge support (`m41denx/vyos-1x`)
+          - `neohawk` OS prerequisites (`iptables`, `ipset`, `bpffs` on `/sys/fs/bpf`, `nf_conntrack` preloaded)
+          - Extra CLI tools: `screen`, `tmux`, `micro`, `rsync`
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "VyOS ${VER} (EoIP + XDP/neohawk)" \
+              --notes "${NOTES}"
+          fi
