@@ -166,6 +166,8 @@ def build_package(package: dict, dependencies: list,
             build_ipt_netflow(package['commit_id'], package['scm_url'])
         elif package['build_cmd'] == 'build_nat_rtsp':
             build_nat_rtsp(package['commit_id'], package['scm_url'])
+        elif package['build_cmd'] == 'build_eoip':
+            build_eoip(package['commit_id'], package['scm_url'])
         else:
             run(package['build_cmd'], cwd=repo_dir, check=True, shell=True)
 
@@ -272,6 +274,13 @@ def build_nat_rtsp(commit_id, scm_url):
     repo_dir = Path('nat-rtsp')
     clone_or_update_repo(repo_dir, scm_url, commit_id)
     run(['./build-nat-rtsp.sh'], check=True)
+
+
+def build_eoip(commit_id, scm_url):
+    """Build MikroTik-compatible EoIP kernel modules and CLI"""
+    repo_dir = Path('eoip')
+    clone_or_update_repo(repo_dir, scm_url, commit_id)
+    run(['./build-eoip.sh'], check=True)
 
 
 if __name__ == '__main__':

@@ -8,3 +8,4 @@
 # accumulating in the persistence overlay. The retired VyOS live-boot fork used
 # to append this very line from the initramfs (T3990).
 tmpfs /var/tmp tmpfs nosuid,nodev 0 0
+bpffs /sys/fs/bpf bpf defaults 0 0
